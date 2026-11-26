@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07130e">
+  <title>Bingo de Natal</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎄</text></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Mountains+of+Christmas:wght@700&family=Outfit:wght@300;400;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-view="register" data-atab="roleta">
+  <div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div>
+  <canvas id="snow" aria-hidden="true"></canvas>
+
+  <main class="app">
+    <!-- ================= TOPO ================= -->
+    <header class="top glass">
+      <div class="brand">
+        <span class="logo">🎄</span>
+        <div>
+          <h1>Bingo de Natal</h1>
+          <small class="muted" id="eventName">Festa de Natal</small>
+        </div>
+      </div>
+      <div class="top-right">
+        <span class="pill" id="statusPill" data-status="parado">Aguardando início</span>
+        <button class="btn sm ghost" id="btnAdmin" title="Painel do organizador">⚙<span class="lbl"> Admin</span></button>
+      </div>
+    </header>
+
+    <!-- ================= INSCRIÇÃO ================= -->
+    <section class="view" id="v-register">
+      <div class="glass block reg-form">
+        <div class="reg-inner">
+          <span class="kicker">🎅 Inscrições abertas</span>
+          <h2>Garanta sua cartela</h2>
+          <p class="muted">Digite seu nome e seu ID. Você recebe na hora uma cartela com 24 números.</p>
+          <form id="regForm" class="stack" autocomplete="off" novalidate>
+            <label class="field"><span>Nome</span><input id="regName" maxlength="30" placeholder="Seu nome" required></label>
+            <label class="field"><span>ID</span><input id="regId" maxlength="20" placeholder="Seu ID" required></label>
+            <button class="btn primary lg" type="submit" id="regBtn">🎁 Receber minha cartela</button>
+            <p class="err" id="regErr" role="alert"></p>
+          </form>
+          <p class="muted small"><b data-players-count>0</b> pessoas já pegaram cartela</p>
+        </div>
+      </div>
+
+      <div class="glass block info-pattern">
+        <h3>Valendo agora</h3>
+        <div class="pattern-show">
+          <div class="mini" data-mini></div>
+          <div class="pattern-txt"><strong data-pattern-label>—</strong><span class="muted" data-pattern-desc></span></div>
+        </div>
+      </div>
+
+      <div class="glass block info-ball">
+        <h3>Última bola <small class="muted"><span data-drawn-count>0</span>/90</small></h3>
+        <div class="ball-row">
+          <div class="ball lg" data-last-ball>–</div>
+          <div class="recent" data-recent></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= CARTELA DO JOGADOR ================= -->
+    <section class="view" id="v-card">
+      <div class="glass block card-block">
+        <div class="card-head">
+          <div class="who">
+            <small class="muted">Cartela de</small>
+            <strong id="meName">—</strong>
+            <small class="muted" id="meId"></small>
+          </div>
+          <button class="btn ghost sm" id="btnLeave">Sair</button>
+        </div>
+        <div class="card-wrap"><div class="bingo-card" id="card"></div></div>
+        <div class="card-foot" id="cardFoot"></div>
+      </div>
+
+      <div class="glass block info-ball">
+        <h3>Última bola <small class="muted"><span data-drawn-count>0</span>/90</small></h3>
+        <div class="ball-row">
+          <div class="ball lg" data-last-ball>–</div>
+          <div class="recent" data-recent></div>
+        </div>
+      </div>
+
+      <div class="glass block info-pattern">
+        <h3>Valendo agora</h3>
+        <div class="pattern-show">
+          <div class="mini" data-mini></div>
+          <div class="pattern-txt"><strong data-pattern-label>—</strong><span class="muted" data-pattern-desc></span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= ADMIN ================= -->
+    <section class="view" id="v-admin">
+      <nav class="a-tabs glass">
+        <button data-tab="roleta" class="on">🎡 Roleta</button>
+        <button data-tab="painel">🔢 Painel</button>
+        <button data-tab="cartelas">🎫 Cartelas</button>
+      </nav>
+
+      <div class="glass block a-roleta" data-tabp>
+        <div class="blk-head"><h3>Roleta 1–90</h3><span class="muted small">1 bola a cada 4,3 s</span></div>
+        <div class="roleta-wrap">
+          <div class="roleta" id="roleta">
+            <div class="ring"></div><div class="ring r2"></div>
+            <div class="ball xl" id="admBall">🎄</div>
+          </div>
+        </div>
+        <div class="a-count"><b id="admCount">0</b><span>/ 90 bolas</span></div>
+        <div class="a-controls">
+          <button class="btn primary" id="btnStart">▶ Iniciar sorteio</button>
+          <button class="btn" id="btnOne" title="Sortear só uma bola">＋1</button>
+          <button class="btn" id="btnReset" title="Nova rodada (zera as bolas)">↺</button>
+        </div>
+        <div class="toggles">
+          <label class="tg"><input type="checkbox" id="tVoice" checked><i></i>Narrar números</label>
+          <label class="tg"><input type="checkbox" id="tAuto" checked><i></i>Pausar com ganhador</label>
+        </div>
+      </div>
+
+      <div class="glass block a-pattern" data-tabp>
+        <h3>Modo da cartela <small class="muted">(aparece para todos)</small></h3>
+        <div class="pattern-btns" id="patternBtns"></div>
+      </div>
+
+      <div class="glass block a-board" data-tabp>
+        <div class="blk-head"><h3>Painel de bolas</h3><span class="muted small"><b id="admCount2">0</b> sorteadas</span></div>
+        <div class="board-wrap"><div class="board" id="board"></div></div>
+      </div>
+
+      <div class="glass block a-players" data-tabp>
+        <div class="blk-head">
+          <h3>Cartelas <span class="badge" id="pCount">0</span></h3>
+          <span class="badge gold" id="wCount" hidden>0 BINGO</span>
+        </div>
+        <input class="search" id="pSearch" placeholder="Buscar nome ou ID…">
+        <div class="plist" id="plist"></div>
+        <div class="a-foot">
+          <button class="btn sm" id="btnNewCards">🔀 Novas cartelas</button>
+          <button class="btn sm danger" id="btnClear">🗑 Limpar inscritos</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal -->
+  <div class="modal" id="modal" aria-hidden="true">
+    <div class="modal-panel glass" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <h3 id="modalTitle"></h3>
+      <div id="modalBody"></div>
+      <div class="modal-actions" id="modalActions"></div>
+    </div>
+  </div>
+
+  <!-- BINGO! -->
+  <div class="bingo-overlay" id="bingo">
+    <div class="confetti" id="confetti"></div>
+    <div class="bingo-box glass">
+      <div class="bingo-word">BINGO!</div>
+      <p>Você completou o padrão <b id="bingoPattern"></b>!<br>Avise o organizador para conferir sua cartela.</p>
+      <button class="btn primary" id="bingoClose">Ver minha cartela</button>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
