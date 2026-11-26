@@ -10,7 +10,7 @@
   const CFG = window.BINGO_CONFIG || {};
   const DRAW_MS = 4300;          // intervalo entre bolas
   const SPIN_MS = 1500;          // duração do giro antes de revelar
-  const POLL_MS = 5000;          // atualização de segurança (além do tempo real)
+  const POLL_MS = 3000;          // conferência de segurança (além do tempo real)
   const LETTERS = ['N', 'A', 'T', 'A', 'L'];
   const FREE = 12;               // índice do centro (bloqueado / grátis)
   const K_PID = 'bingoNatal.pid', K_NAME = 'bingoNatal.name', K_PASS = 'bingoNatal.pass';
@@ -39,6 +39,15 @@
   });
   const local = mkStore('localStorage');
   const sess = mkStore('sessionStorage');
+
+  // "Maria Souza" -> "maria-souza"
+  const slug = t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  // pasta onde o site está publicado (ex.: /bingo-natal/), descoberta pelo endereço do app.js
+  const BASE_URL = (() => {
+    const src = (document.currentScript && document.currentScript.src) || location.href;
+    return src.replace(/[^/]*([?#].*)?$/, '');
+  })();
 
   function genCard() {
     const card = new Array(25).fill(0);
@@ -101,11 +110,17 @@
       newCards: pass => rpc('admin_new_cards', { pass }),
       removePlayer: (pass, pid) => rpc('admin_remove_player', { pass, p_pid: pid }),
       clearPlayers: pass => rpc('admin_clear_players', { pass }),
+      // Tempo real em 2 caminhos: mudanças do banco + transmissão direta (broadcast)
       subscribe(cb) {
-        sb.channel('bingo-natal')
+        this._ch = sb.channel('bingo-natal', { config: { broadcast: { self: false } } })
+          .on('broadcast', { event: 'game' }, m => cb('game', m.payload))
+          .on('broadcast', { event: 'players' }, () => cb('players'))
           .on('postgres_changes', { event: '*', schema: 'public', table: 'game' }, p => cb('game', p.new))
           .on('postgres_changes', { event: '*', schema: 'public', table: 'players' }, () => cb('players'))
-          .subscribe();
+          .subscribe(st => { if (st === 'SUBSCRIBED') cb('reconnected'); });
+      },
+      broadcast(event, payload) {
+        try { if (this._ch) this._ch.send({ type: 'broadcast', event, payload: payload || {} }); } catch (e) { /* ignore */ }
       },
     };
   }
@@ -158,11 +173,40 @@
       async removePlayer(p, pid) { auth(p); const db = read(); delete db.players[pid]; write(db, 'players'); },
       async clearPlayers(p) { auth(p); const db = read(); db.players = {}; reset(db); write(db, 'game', 'players'); },
       subscribe(cb) { listeners.push(cb); },
+      broadcast() { /* demo: as abas já se sincronizam pelo navegador */ },
     };
   }
 
-  const useSupabase = !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY && window.supabase);
-  const api = useSupabase ? makeSupabaseApi() : makeLocalApi();
+  // Escolhe o banco: Supabase (online) ou demonstração. Guarda o motivo se cair na demonstração.
+  let api = null, demoReason = '';
+  function loadScript(src) {
+    return new Promise(res => {
+      const t = document.createElement('script');
+      t.src = src; t.onload = () => res(true); t.onerror = () => res(false);
+      document.head.appendChild(t);
+    });
+  }
+  async function pickApi() {
+    if (!window.BINGO_CONFIG) {
+      demoReason = 'o arquivo <b>config.js</b> não carregou (não foi enviado ao GitHub ou tem erro de digitação).';
+      return makeLocalApi();
+    }
+    const url = String(CFG.SUPABASE_URL || '').trim(), key = String(CFG.SUPABASE_ANON_KEY || '').trim();
+    if (!url || !key) {
+      demoReason = 'o <b>config.js</b> no site está com ' + (!url && !key ? 'a URL e a chave vazias' : !url ? 'a URL vazia' : 'a chave vazia') + '.';
+      return makeLocalApi();
+    }
+    if (!/^https:\/\/[^/]+\.supabase\.(co|in)\/?$/.test(url)) {
+      console.warn('[Bingo] SUPABASE_URL incomum:', url);
+    }
+    if (!window.supabase) await loadScript('https://unpkg.com/@supabase/supabase-js@2/dist/umd/supabase.js');
+    if (!window.supabase) {
+      demoReason = 'a biblioteca do Supabase não carregou (sem internet ou bloqueada por bloqueador de anúncios).';
+      return makeLocalApi();
+    }
+    CFG.SUPABASE_URL = url.replace(/\/+$/, ''); CFG.SUPABASE_ANON_KEY = key;
+    return makeSupabaseApi();
+  }
 
   /* =================== estado =================== */
   const S = {
@@ -170,7 +214,7 @@
     timer: null, busy: false, pending: null, spinIv: null,
     voice: local.get('bingoNatal.voice') !== '0',
     autoPause: local.get('bingoNatal.auto') !== '0',
-    winners: new Set(), bingoKey: null, tick: 0,
+    winners: new Set(), bingoKey: null, tick: 0, marks: new Set(), marksKey: null, nopeAt: 0,
     offline: false, lastErrToast: 0,
   };
   const view = () => document.body.dataset.view;
@@ -280,7 +324,8 @@
   }
 
   /* =================== cartela =================== */
-  function paintCard(el, card, drawn, pattern, justBall) {
+  // marked: Set de índices marcados | showTarget: contorna o padrão (só no admin)
+  function paintCard(el, card, marked, pattern, showTarget) {
     const sig = card.join(',');
     if (el.dataset.sig !== sig) {
       el.dataset.sig = sig;
@@ -289,25 +334,57 @@
           ? `<div class="bc free" data-i="${i}">★</div>`
           : `<div class="bc" data-i="${i}">${n}</div>`).join('');
     }
-    const set = new Set(drawn);
+    const set = new Set([...marked].map(i => card[i]));
     const ev = evaluate(card, set, pattern);
-    const target = new Set(ev.best || []);
+    const target = new Set(showTarget ? (ev.best || []) : []);
     el.querySelectorAll('.bc').forEach(c => {
       const i = +c.dataset.i;
-      c.classList.toggle('hit', i !== FREE && set.has(card[i]));
+      c.classList.toggle('hit', i !== FREE && marked.has(i));
       c.classList.toggle('target', target.has(i));
-      c.classList.toggle('just', i !== FREE && card[i] === justBall);
     });
     el.classList.toggle('won', ev.win);
     return ev;
   }
 
-  function renderMe(isNewBall) {
+  /* ---- marcação manual (salva no aparelho, por cartela e rodada) ---- */
+  function loadMarks() {
+    if (!S.me || !S.game) return;
+    const key = S.me.pid + '|' + S.game.round + '|' + S.me.card.join(',');
+    if (S.marksKey === key) return;
+    S.marksKey = key; S.marks = new Set();
+    try {
+      const saved = JSON.parse(local.get('bingoNatal.marks.' + S.me.pid) || 'null');
+      if (saved && saved.key === key) S.marks = new Set(saved.marks);
+    } catch (e) { /* ignore */ }
+  }
+  function saveMarks() {
+    if (!S.me) return;
+    local.set('bingoNatal.marks.' + S.me.pid, JSON.stringify({ key: S.marksKey, marks: [...S.marks] }));
+  }
+  function toggleMark(cell) {
+    if (!S.me || !S.game || !cell || cell.classList.contains('free')) return;
+    const i = +cell.dataset.i, n = S.me.card[i];
+    if (S.marks.has(i)) S.marks.delete(i);
+    else if (S.game.drawn.includes(n)) S.marks.add(i);
+    else {
+      cell.classList.remove('nope'); void cell.offsetWidth; cell.classList.add('nope');
+      if (Date.now() - S.nopeAt > 1500) { S.nopeAt = Date.now(); toast(`O número <b>${n}</b> ainda não foi sorteado`, 'err', 1800); }
+      return;
+    }
+    saveMarks(); renderMe();
+  }
+
+  function renderMe() {
     if (!S.me || !S.game) return;
     const g = S.game;
     $('#meName').textContent = S.me.name;
     $('#meId').textContent = 'ID ' + S.me.pid;
-    const ev = paintCard($('#card'), S.me.card, g.drawn, g.pattern, isNewBall ? lastOf(g.drawn) : null);
+    loadMarks();
+    // remove marcação de número que não está mais entre os sorteados
+    let changed = false;
+    S.marks.forEach(i => { if (!g.drawn.includes(S.me.card[i])) { S.marks.delete(i); changed = true; } });
+    if (changed) saveMarks();
+    const ev = paintCard($('#card'), S.me.card, S.marks, g.pattern, false);
     const p = PATTERNS[g.pattern] || PATTERNS.horizontal;
     const foot = $('#cardFoot');
     if (ev.win) {
@@ -318,8 +395,8 @@
     } else {
       foot.className = 'card-foot';
       foot.innerHTML = g.drawn.length
-        ? `Faltam <b>${ev.missing}</b> para fechar <b>${p.label}</b>`
-        : `Aguarde o sorteio · valendo <b>${p.label}</b>`;
+        ? `Toque nos números sorteados para marcar · faltam <b>${ev.missing}</b>`
+        : 'Aguarde o sorteio. Depois toque nos números para marcar.';
     }
   }
 
@@ -376,6 +453,7 @@
       <div class="prow ${ev.win ? 'win' : ''}" data-pid="${esc(p.pid)}">
         <div class="pinfo"><b>${esc(p.name)}</b><small>ID ${esc(p.pid)}</small></div>
         <span class="pmiss">${ev.win ? '🎉 BINGO' : g.drawn.length ? 'faltam ' + ev.missing : 'pronto'}</span>
+        <button type="button" class="ibtn" data-act="link" title="Copiar link da cartela">🔗</button>
         <button type="button" class="ibtn" data-act="view" title="Ver cartela">👁</button>
         <button type="button" class="ibtn danger" data-act="del" title="Remover">✕</button>
       </div>`).join('')
@@ -419,7 +497,7 @@
   async function startDraw() {
     if (S.timer || !S.game) return;
     if (S.game.drawn.length >= 90) { toast('Todas as 90 bolas já saíram. Faça uma nova rodada.'); return; }
-    try { await api.setStatus(S.pass, 'sorteando'); } catch (e) { toast(esc(errMsg(e)), 'err'); return; }
+    try { await api.setStatus(S.pass, 'sorteando'); pushGame(); } catch (e) { toast(esc(errMsg(e)), 'err'); return; }
     S.timer = setInterval(drawOnce, DRAW_MS);
     updateStartBtn();
     drawOnce();
@@ -427,7 +505,7 @@
   async function stopDraw(status = 'pausado') {
     if (S.timer) { clearInterval(S.timer); S.timer = null; }
     updateStartBtn();
-    try { await api.setStatus(S.pass, status); } catch (e) { /* ignore */ }
+    try { await api.setStatus(S.pass, status); pushGame(); } catch (e) { /* ignore */ }
   }
 
   async function drawOnce() {
@@ -448,7 +526,7 @@
       S.pending = null;
       spinStop(n);
       speak(n);
-      await refreshGame();
+      await pushGame();
       renderBoard();
       await refreshPlayers();
       checkWinners();
@@ -489,16 +567,70 @@
       html: '<div class="bingo-card modal-card" id="mCard"></div><p class="muted" id="mFoot" style="text-align:center"></p>',
       actions: [{ label: 'Fechar', cls: 'primary' }],
       onOpen: () => {
-        const ev = paintCard($('#mCard'), p.card, S.game.drawn, S.game.pattern, null);
+        const set = new Set(S.game.drawn);
+        const marked = new Set(p.card.map((n, i) => (i !== FREE && set.has(n) ? i : -1)).filter(i => i >= 0));
+        const ev = paintCard($('#mCard'), p.card, marked, S.game.pattern, true);
         $('#mFoot').innerHTML = ev.win ? '✅ <b>Cartela confirmada: BINGO!</b>' : `Faltam <b>${ev.missing}</b> para ${esc(PATTERNS[S.game.pattern].label)}`;
       },
     });
+  }
+
+  /* =================== link pessoal da cartela =================== */
+  function linkFor(p, all) {
+    const s0 = slug(p.name) || slug(p.pid);
+    const twins = (all || []).filter(x => x.pid !== p.pid && slug(x.name) === s0).length;
+    return BASE_URL + (twins ? s0 + '-' + slug(p.pid) : s0);
+  }
+  async function shareLink(p) {
+    let all = S.players;
+    try { all = await api.listPlayers(); } catch (e) { /* usa o que tiver */ }
+    const url = linkFor(p, all);
+    if (!isAdmin() && navigator.share) {
+      try { await navigator.share({ title: 'Minha cartela · Bingo de Natal', text: 'Minha cartela do Bingo de Natal 🎄', url }); return; } catch (e) { /* cancelou */ }
+    }
+    try { await navigator.clipboard.writeText(url); toast('🔗 Link copiado!<br><small>' + esc(url) + '</small>', 'gold', 4000); return; } catch (e) { /* sem permissão */ }
+    openModal({
+      title: '🔗 Link da cartela',
+      html: `<p>Copie e envie:</p><input class="search" id="linkBox" readonly value="${esc(url)}">`,
+      actions: [{ label: 'Fechar', cls: 'primary' }],
+      onOpen: () => { const i = $('#linkBox'); i.focus(); i.select(); },
+    });
+  }
+  // lê o nome do link: ?u=maria-souza  (o 404.html transforma /maria-souza nisso)
+  function linkSlug() {
+    const q = new URLSearchParams(location.search).get('u');
+    if (q) return slug(q);
+    const rest = location.href.split(/[?#]/)[0].startsWith(BASE_URL) ? location.href.split(/[?#]/)[0].slice(BASE_URL.length) : '';
+    return rest && !/\.html?$/.test(rest) ? slug(decodeURIComponent(rest)) : '';
+  }
+  async function openFromLink(u) {
+    let all = [];
+    try { all = (await api.listPlayers()) || []; } catch (e) { netErr(e); return false; }
+    const byName = all.filter(p => slug(p.name) === u);
+    const p = byName.length === 1 ? byName[0] : all.find(x => slug(x.name) + '-' + slug(x.pid) === u);
+    try { history.replaceState(null, '', BASE_URL + u); } catch (e) { /* ignore */ }
+    if (p) {
+      S.me = p; local.set(K_PID, p.pid); local.set(K_NAME, p.name);
+      setView('card'); renderMe();
+      return true;
+    }
+    setView('register');
+    if (byName.length > 1) {
+      $('#regName').value = byName[0].name; $('#regId').value = '';
+      $('#regErr').textContent = 'Tem mais de uma pessoa com esse nome. Digite seu ID para abrir a sua cartela.';
+      setTimeout(() => $('#regId').focus(), 100);
+    } else {
+      $('#regErr').textContent = 'Cartela não encontrada para esse link. Faça sua inscrição abaixo.';
+    }
+    return false;
   }
 
   /* =================== dados =================== */
   function applyGame(g) {
     if (!g) return;
     const prev = S.game;
+    if (prev && g.round === prev.round && Array.isArray(g.drawn) && g.drawn.length < prev.drawn.length &&
+        g.updated_at && prev.updated_at && g.updated_at < prev.updated_at) return;
     S.game = { ...g, drawn: Array.isArray(g.drawn) ? g.drawn.map(Number) : [] };
     const newRound = prev && prev.round !== S.game.round;
     const patChanged = prev && prev.pattern !== S.game.pattern;
@@ -508,7 +640,7 @@
 
     renderStatus(); renderPattern();
     renderBalls(isNewBall && !isAdmin());
-    if (S.me) renderMe(isNewBall);
+    if (S.me) renderMe();
     if (isAdmin()) { renderBoard(); renderPlayers(); updateStartBtn(); }
 
     if (patChanged && !isAdmin()) {
@@ -521,6 +653,12 @@
   async function refreshGame() {
     try { const g = await api.getGame(); netOk(); applyGame(g); } catch (e) { netErr(e); }
   }
+  // admin: busca o jogo atualizado e transmite para todos na hora
+  async function pushGame() {
+    await refreshGame();
+    if (S.game) api.broadcast('game', S.game);
+  }
+
   async function refreshPlayers() {
     if (!isAdmin()) return;
     try { S.players = (await api.listPlayers()) || []; netOk(); renderPlayers(); } catch (e) { netErr(e); }
@@ -534,7 +672,7 @@
         if (view() === 'card') { setView('register'); toast('Sua cartela foi removida pelo organizador.', 'err'); }
         return;
       }
-      S.me = p; renderMe(false);
+      S.me = p; renderMe();
     } catch (e) { netErr(e); }
   }
   async function refreshCount() {
@@ -543,6 +681,7 @@
 
   let playersDeb = null;
   function onChange(table, payload) {
+    if (table === 'reconnected') { refreshGame(); refreshMe(); refreshPlayers(); return; }
     if (table === 'game') {
       if (payload && payload.id === 1) applyGame(payload); else refreshGame();
     } else if (table === 'players') {
@@ -570,7 +709,7 @@
     if (S.timer) await stopDraw('pausado');
     S.pass = null; sess.del(K_PASS);
     setView(S.me ? 'card' : 'register');
-    renderPattern(); renderBalls(false); renderMe(false); refreshCount();
+    renderPattern(); renderBalls(false); renderMe(); refreshCount();
   }
 
   function openLogin() {
@@ -609,10 +748,12 @@
       try {
         const p = await api.register(name, pid);
         S.me = p; local.set(K_PID, p.pid); local.set(K_NAME, p.name);
-        setView('card'); renderMe(false); refreshCount();
-        toast(`🎄 Boa sorte, <b>${esc(p.name)}</b>!`);
+        setView('card'); renderMe(); refreshCount();
+        const back = p.created_at && Date.now() - new Date(p.created_at).getTime() > 15000;
+        if (!back) api.broadcast('players');
+        toast(back ? `👋 Bem-vindo de volta, <b>${esc(p.name)}</b>! Essa é a sua cartela.` : `🎄 Boa sorte, <b>${esc(p.name)}</b>!`);
       } catch (ex) { err.textContent = errMsg(ex); }
-      finally { btn.disabled = false; btn.textContent = '🎁 Receber minha cartela'; }
+      finally { btn.disabled = false; btn.textContent = '🎁 Receber / ver minha cartela'; }
     });
 
     $('#btnLeave').onclick = async () => {
@@ -627,6 +768,14 @@
       else openLogin();
     };
 
+    $('#card').addEventListener('click', e => toggleMark(e.target.closest('.bc')));
+    const lb = document.createElement('button');
+    lb.type = 'button'; lb.className = 'btn ghost sm'; lb.id = 'btnLink'; lb.textContent = '🔗 Link';
+    lb.title = 'Copiar o link da minha cartela';
+    lb.onclick = () => { if (S.me) shareLink(S.me); };
+    const leave = $('#btnLeave'), grp = document.createElement('div');
+    grp.style.cssText = 'display:flex;gap:6px;flex:0 0 auto';
+    leave.before(grp); grp.append(lb, leave);
     $('#bingoClose').onclick = hideBingo;
     $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(true); });
     document.addEventListener('keydown', e => { if (e.key === 'Escape') { if ($('#modal').classList.contains('open')) closeModal(true); hideBingo(); } });
@@ -637,19 +786,19 @@
     $('#btnReset').onclick = async () => {
       if (!(await confirmBox('Nova rodada?', 'Os números sorteados serão zerados. As cartelas de todos continuam as mesmas.', 'Nova rodada', 'primary'))) return;
       await stopDraw('parado');
-      try { await api.resetRound(S.pass); $('#admBall').textContent = '🎄'; S.winners.clear(); await refreshGame(); toast('🔄 Nova rodada iniciada'); }
+      try { await api.resetRound(S.pass); $('#admBall').textContent = '🎄'; S.winners.clear(); await pushGame(); toast('🔄 Nova rodada iniciada'); }
       catch (e) { toast(esc(errMsg(e)), 'err'); }
     };
     $('#btnNewCards').onclick = async () => {
       if (!(await confirmBox('Gerar novas cartelas?', 'Todos os inscritos recebem uma cartela nova e começa uma nova rodada (bolas zeradas).', 'Gerar novas', 'primary'))) return;
       await stopDraw('parado');
-      try { await api.newCards(S.pass); $('#admBall').textContent = '🎄'; S.winners.clear(); await refreshGame(); await refreshPlayers(); toast('🔀 Novas cartelas geradas'); }
+      try { await api.newCards(S.pass); $('#admBall').textContent = '🎄'; S.winners.clear(); await pushGame(); api.broadcast('players'); await refreshPlayers(); toast('🔀 Novas cartelas geradas'); }
       catch (e) { toast(esc(errMsg(e)), 'err'); }
     };
     $('#btnClear').onclick = async () => {
       if (!(await confirmBox('Limpar inscritos?', 'Remove <b>TODOS</b> os jogadores e suas cartelas. Não dá para desfazer.', 'Remover todos'))) return;
       await stopDraw('parado');
-      try { await api.clearPlayers(S.pass); $('#admBall').textContent = '🎄'; S.winners.clear(); await refreshGame(); await refreshPlayers(); toast('🗑 Inscritos removidos'); }
+      try { await api.clearPlayers(S.pass); $('#admBall').textContent = '🎄'; S.winners.clear(); await pushGame(); api.broadcast('players'); await refreshPlayers(); toast('🗑 Inscritos removidos'); }
       catch (e) { toast(esc(errMsg(e)), 'err'); }
     };
     $('#patternBtns').addEventListener('click', async e => {
@@ -658,7 +807,7 @@
       if (S.game && S.game.pattern === key) return;
       try {
         await api.setPattern(S.pass, key);
-        await refreshGame();
+        await pushGame();
         toast(`🎯 Valendo: <b>${PATTERNS[key].label}</b>`, 'gold');
         speak('Valendo: ' + PATTERNS[key].label);
         checkWinners();
@@ -670,9 +819,10 @@
       const pid = btn.closest('.prow').dataset.pid;
       const p = S.players.find(x => String(x.pid) === pid);
       if (btn.dataset.act === 'view') viewCard(pid);
+      if (btn.dataset.act === 'link' && p) shareLink(p);
       if (btn.dataset.act === 'del' && p) {
         if (!(await confirmBox('Remover cartela?', `Remover <b>${esc(p.name)}</b> (ID ${esc(p.pid)}) do bingo?`, 'Remover'))) return;
-        try { await api.removePlayer(S.pass, p.pid); await refreshPlayers(); toast('Cartela removida'); }
+        try { await api.removePlayer(S.pass, p.pid); api.broadcast('players'); await refreshPlayers(); toast('Cartela removida'); }
         catch (ex) { toast(esc(errMsg(ex)), 'err'); }
       }
     });
@@ -718,6 +868,7 @@
   /* =================== início =================== */
   async function init() {
     $('#eventName').textContent = CFG.EVENT_NAME || 'Festa de Natal';
+    api = await pickApi();
     buildAdmin(); bind(); snow();
     const savedName = local.get(K_NAME); if (savedName) $('#regName').value = savedName;
 
@@ -725,12 +876,14 @@
     await refreshGame();
     if (!S.game) applyGame({ id: 1, pattern: 'horizontal', status: 'parado', drawn: [], round: 1 });
 
-    const pid = local.get(K_PID);
+    const u = linkSlug();
+    const fromLink = u ? await openFromLink(u) : false;
+    const pid = fromLink ? null : local.get(K_PID);
     if (pid) {
-      try { const p = await api.getPlayer(pid); if (p) { S.me = p; setView('card'); renderMe(false); } else local.del(K_PID); }
+      try { const p = await api.getPlayer(pid); if (p) { S.me = p; setView('card'); renderMe(); } else local.del(K_PID); }
       catch (e) { netErr(e); }
     }
-    const pass = sess.get(K_PASS);
+    const pass = u ? null : sess.get(K_PASS);
     if (pass) {
       try { if (await api.login(pass)) { S.pass = pass; await enterAdmin(); } else sess.del(K_PASS); } catch (e) { /* ignore */ }
     }
@@ -743,8 +896,16 @@
       if (view() === 'register') refreshCount();
     }, POLL_MS);
 
+    const wake = () => { if (document.visibilityState === 'visible') { refreshGame(); refreshMe(); refreshPlayers(); } };
+    document.addEventListener('visibilitychange', wake);
+    addEventListener('focus', wake);
+    addEventListener('online', wake);
+
     if (api.mode === 'local') {
-      toast('🧪 Modo demonstração: configure o Supabase no <b>config.js</b> para jogar online.', '', 6000);
+      console.warn('[Bingo] Modo demonstração:', demoReason.replace(/<[^>]+>/g, ''));
+      toast('🧪 <b>Modo demonstração</b>: ' + demoReason, 'err', 9000);
+    } else {
+      console.info('[Bingo] Conectado ao Supabase:', CFG.SUPABASE_URL);
     }
   }
 
