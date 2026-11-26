@@ -369,3 +369,10 @@ body[data-view=admin] #v-admin{display:grid}
 @media (prefers-reduced-motion:reduce){
   *{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition:none !important}
 }
+
+/* ---------- marcação manual da cartela ---------- */
+#card .bc:not(.free){cursor:pointer;user-select:none;-webkit-user-select:none;touch-action:manipulation}
+#card .bc:not(.free):active{transform:scale(.94)}
+#card .bc.hit{animation:pop .35s cubic-bezier(.2,1.6,.4,1)}
+.bc.nope{animation:shake .4s}
+@keyframes shake{20%,60%{transform:translateX(-5px)}40%,80%{transform:translateX(5px)}}

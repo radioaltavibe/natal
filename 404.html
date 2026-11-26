@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bingo de Natal</title>
+  <style>
+    html,body{height:100%;margin:0}
+    body{display:grid;place-items:center;font-family:system-ui,sans-serif;color:#f6f0e6;
+      background:linear-gradient(160deg,#06110c,#0a1d15 50%,#130a0d)}
+  </style>
+</head>
+<body>
+  <p>🎄 Abrindo a cartela…</p>
+  <script>
+    // Link pessoal: /maria-souza  →  index.html?u=maria-souza
+    // Funciona com site na raiz (usuario.github.io) ou numa pasta (usuario.github.io/repositorio).
+    (async function () {
+      var segs = location.pathname.split('/').filter(Boolean);
+      var bases = [];
+      if (segs.length > 1) bases.push({ base: '/' + segs[0] + '/', rest: segs.slice(1).join('-') });
+      bases.push({ base: '/', rest: segs.join('-') });
+      for (var i = 0; i < bases.length; i++) {
+        try {
+          var r = await fetch(bases[i].base + 'app.js', { method: 'HEAD', cache: 'no-store' });
+          if (r.ok) { location.replace(bases[i].base + '?u=' + encodeURIComponent(bases[i].rest)); return; }
+        } catch (e) { /* tenta a próxima */ }
+      }
+      location.replace('/');
+    })();
+  </script>
+</body>
+</html>
